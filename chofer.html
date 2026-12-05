@@ -13,7 +13,8 @@
 <meta name="apple-mobile-web-app-title" content="Ruta Chofer">
 <meta name="theme-color" content="#14202b">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;600;700&family=Barlow:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;600;700&family=Barlow:wght@400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<noscript><link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;600;700&family=Barlow:wght@400;500&display=swap" rel="stylesheet"></noscript>
 <script>
 /** @license
  *
@@ -533,6 +534,7 @@ Lo más seguro es pedirle a tu administrador la liga de la app en vez de este ar
 </div></noscript>
 <main>
   <div class="connbar" id="conn" role="status" aria-live="polite" hidden></div>
+  <div class="connbar" id="sincBar" role="status" aria-live="polite" hidden><span id="sincTexto"></span> <button type="button" class="btn sm" id="btnEnviarAhora">Enviar ahora</button></div>
   <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
     <div style="display:flex;flex-wrap:wrap;gap:8px">
       <button type="button" class="btn" id="btnInstalar" hidden>📲 Agregar a pantalla de inicio</button>
@@ -614,9 +616,13 @@ async function sbFetch(path,opts){
   const cfg=sbConfig();
   if(!cfg||!cfg.url||!cfg.key)throw new Error('Falta configurar la conexión a Supabase (⚙️ Configuración).');
   const headers=Object.assign({apikey:cfg.key,Authorization:'Bearer '+cfg.key,'Content-Type':'application/json'},opts.headers||{});
+  const ctl=(typeof AbortController!=='undefined')?new AbortController():null;
+  const aviso=ctl?setTimeout(()=>ctl.abort(),opts.timeout||20000):null;
+  const init=Object.assign({},opts,{headers});delete init.timeout;if(ctl)init.signal=ctl.signal;
   let res;
-  try{res=await fetch(cfg.url+path,Object.assign({},opts,{headers}))}
+  try{res=await fetch(cfg.url+path,init)}
   catch(e){throw new Error('No hay conexión con el servidor.')}
+  finally{if(aviso)clearTimeout(aviso)}
   if(!res.ok){
     let msg='Error del servidor ('+res.status+')';
     try{const j=await res.json();if(j&&(j.message||j.error_description||j.hint))msg=j.message||j.error_description||j.hint}catch(e){}
@@ -719,7 +725,7 @@ function vista(){vistaSesion()}
 function llenarSel(){
   $('selWrapC').hidden=!rutas.length;
   $('rutasC').innerHTML=rutas.map(r=>{const f=r.estado==='finalizada',t=totales(r);
-    return `<div class="rtRow"><button type="button" class="rt" data-r="${esc(r.id)}" aria-pressed="${r.id===rutaId}"><div class="top"><strong>${esc(r.chofer)}</strong><span class="badge ${f?'b-entregado':'b-pend'}">${f?'Finalizada':'Activa'}</span></div><div class="meta">${esc(r.ruta)} - ${esc(r.unidad)} - ${esc(fF(r.fecha))}</div><div class="meta">Total: ${fMoney(t.montoRuta)} (${t.nRuta} fact.)</div></button>${f?`<button type="button" class="rtDel" data-x="${esc(r.id)}" aria-label="Eliminar ruta de ${esc(r.chofer)}">✕</button>`:''}</div>`}).join('');
+    return `<div class="rtRow"><button type="button" class="rt" data-r="${esc(r.id)}" aria-pressed="${r.id===rutaId}"><div class="top"><strong>${esc(r.chofer)}</strong><span class="badge ${f?'b-entregado':'b-pend'}">${f?'Finalizada':'Activa'}</span>${(r.sincPendiente||r.finalPendiente)?'<span class="badge b-pend" title="Datos sin enviar al servidor">⏳ sin enviar</span>':''}</div><div class="meta">${esc(r.ruta)} - ${esc(r.unidad)} - ${esc(fF(r.fecha))}</div><div class="meta">Total: ${fMoney(t.montoRuta)} (${t.nRuta} fact.)</div></button>${(f&&!r.finalPendiente)?`<button type="button" class="rtDel" data-x="${esc(r.id)}" aria-label="Eliminar ruta de ${esc(r.chofer)}">✕</button>`:''}</div>`}).join('');
 }
 $('rutasC').addEventListener('click',e=>{
   const x=e.target.closest('[data-x]');if(x)return confirmar(x,'Confirmar',()=>eliminarRuta(x.dataset.x));
@@ -728,6 +734,7 @@ $('rutasC').addEventListener('click',e=>{
 async function eliminarRuta(id){
   const rr=rutas.find(x=>x.id===id);
   if(!rr||rr.estado!=='finalizada'){toast('Solo se pueden eliminar rutas finalizadas.');return}
+  if(rr.finalPendiente){toast('Esta ruta aún no se ha enviado al servidor; espera a tener internet.');return}
   try{await dbOp('delete',id)}catch(_){}
   rutas=rutas.filter(x=>x.id!==id);
   if(rutaId===id)elegir(rutas[0]?rutas[0].id:null);else{llenarSel()}
@@ -777,8 +784,10 @@ $('fLogin').onsubmit=async e=>{
     try{localStorage.setItem('sesionChofer',JSON.stringify(sesion))}catch(e){}
     $('fLogin').reset();
     await cargarRutasDeEstaSesion();
-    llenarSel();vistaSesion();
-    await descargarMisRutas();
+    abrirRutaEnCurso();
+    llenarSel();vistaSesion();pintar();
+    if(rutas.some(rutaAbierta))toast('Tienes una ruta abierta: se trabaja sin conexión y cada entrega se envía al servidor. Usa "Buscar rutas nuevas" si quieres ver si te asignaron otra.');
+    else await descargarMisRutas();
   }catch(e){$('errLogin').textContent=e.message}
 };
 $('btnCerrarSesionTop').onclick=()=>{
@@ -792,7 +801,7 @@ async function descargarMisRutas(){
   if(!sbListo())return toast('Falta configurar la conexión.');
   toast('Buscando rutas…');
   try{
-    const filas=await sbSelect('rutas', 'numero_empleado=eq.' + encodeURIComponent(sesion.numero) + '&or=(estatus.eq.programada,estatus.eq.en%20proceso)&select=*') || [];
+    const filas=await leerRutasAsignadas(sesion.numero);
     let nuevas=0;
     for(const f of filas){
       const ex=rutas.find(x=>x.id===f.id);
@@ -804,7 +813,7 @@ async function descargarMisRutas(){
         const r={id:f.id,numeroEmpleado:f.numero_empleado,chofer:f.chofer,ruta:f.ruta,unidad:f.unidad,fecha:f.fecha,estado:'activa',creada:Date.now(),kmInicial:0,paradas:(f.paradas||[]).map(vacio)};
         rutas.unshift(r);await guardar(r);nuevas++;
       }
-      try{await sbUpdate('rutas','id=eq.'+encodeURIComponent(f.id),{estatus:'en proceso'})}catch(e){}
+      try{await marcarRutaEnProceso(f.id)}catch(e){}
     }
     llenarSel();vistaSesion();
     toast(nuevas?'Rutas actualizadas ('+nuevas+')':'No hay rutas nuevas');
@@ -928,8 +937,8 @@ $('detalle').addEventListener('click',async e=>{
   else if(a==='guardarKm'){
     const v=parseFloat(($('km').value||'').replace(',','.'));
     if(!(v>0)){$('errKm').textContent='Ingresa un kilometraje válido.';return}
-    r.kmInicial=v;await guardar(r);pintar();toast('Km inicial guardado');
-    if(sbListo()){try{await sbUpdate('rutas','id=eq.'+encodeURIComponent(r.id),{km_inicial:v})}catch(e){/* se subirá al finalizar */}}
+    r.kmInicial=v;marcarPendiente(r,'km');await guardar(r);pintar();toast('Km inicial guardado');
+    sincronizarPendientes();
   }
   else if(a==='editar'&&p){editId=id;const ft=p.fotos||[];draft={estatus:p.estatus||'',obs:p.obs||'',fotos:[ft[0],ft[1],ft[2]],devolucion:p.estatus==='entregado'?p.devolucion:undefined,montoDevolucion:p.montoDevolucion||''};errMsg='';pintar();document.getElementById('edit-card')?.scrollIntoView({behavior:'smooth',block:'start'})}
   else if(a==='cancelar'){editId=null;pintar()}
@@ -981,8 +990,9 @@ async function guardarRegistro(){
     if(p.estatus==='entregado')p.historial.push({tipo:'entrega',f:p.hora,ruta:r.id,chofer:r.chofer,texto:'Entregada'});
     else if(p.estatus==='reenvio')p.historial.push({tipo:'reenvio',f:p.hora,ruta:r.id,chofer:r.chofer,texto:p.obs||'Sin motivo capturado'});
   }
+  marcarPendiente(r,'avance',p.id);
   await guardar(r);editId=null;errMsg='';pintar();toast('Registro guardado');
-  if(sbListo()){try{await sbUpdate('rutas','id=eq.'+encodeURIComponent(r.id),{paradas:r.paradas.map(p=>Object.assign({},p,{fotos:[],foto:''}))})}catch(e){/* sin conexión: se sincroniza más tarde */}}
+  sincronizarPendientes();
 }
 function finalizar(b){
   const r=ruta(),pend=r.paradas.filter(p=>!p.estatus).length;
@@ -990,26 +1000,22 @@ function finalizar(b){
   if(pend)return toast('Faltan '+pend+' cliente(s) por registrar');
   confirmar(b,'Confirmar finalizar ruta',async()=>{
     r.estado='finalizada';r.finalizada=Date.now();
-    if(sbListo()){
-      try{
-        const orden=r.paradas.filter(p=>p.hora).sort((a,b)=>new Date(a.hora)-new Date(b.hora)).map(p=>p.cliente);
-        if(orden.length)await sbFetch('/rest/v1/orden_entrega',{method:'POST',headers:{Prefer:'resolution=merge-duplicates'},body:JSON.stringify({ruta:r.ruta,orden,actualizado_en:new Date().toISOString()})});
-      }catch(e){/* no se pudo guardar la memoria del orden; no bloquea el resto */}
-    }
     const t=totales(r);
-    r.codigoInforme=await empacar({tipo:'informe',v:1,ruta:r.ruta,chofer:r.chofer,unidad:r.unidad,km:r.km_Inicial||0,
+    r.codigoInforme=await empacar({tipo:'informe',v:1,ruta:r.ruta,chofer:r.chofer,unidad:r.unidad,km:r.kmInicial||0,
       n_Total:t.nRuta,n_Entregado:t.entregado.length,n_Reenvio:t.reenvio.length,n_Cancelado:t.cancelado.length,
       monto_Ruta:t.montoRuta,monto_Devoluciones:t.montoDevoluciones,monto_Reenvio:t.montoReenvio,monto_Cancelado:t.montoCancelado,
       efectividad:Math.round(t.efectividad*10)/10,
       n_Clientes:t.nClientes,n_Recolectas:t.nRecolectas,n_Recolectas_Realizadas:t.recRealizadas.length,n_Recolectas_Reprogramar:t.recReprogramar.length,n_Recolectas_Canceladas:t.recCancelado.length});
+    marcarPendiente(r,'final');
     await guardar(r);llenarSel();vista();pintar();
     respaldo='';
+    sincronizarPendientes();
     await pdf();
     if(!respaldo){
       rutaId=null;try{localStorage.setItem('rutaId','')}catch(e){}
       editId=null;busquedaFactura='';busquedaCliente='';
       llenarSel();pintar();
-      toast('Ruta finalizada y enviada. Elige otra ruta de la lista.');
+      toast('Ruta finalizada. Se envía al servidor ahora, o en cuanto haya internet.');
     }
   });
 }
@@ -1093,7 +1099,6 @@ async function pdf(){
   d.setTextColor(0);
   const s=x=>x.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/gi,'-');
   const name=`ruta-${s(r.ruta)}-${s(r.chofer)}-${r.fecha}.pdf`,blob=d.output('blob');
-  await sincronizarConSupabase(r,t);
   let dl=null;try{dl=window.claude&&await window.claude.use('downloads')}catch(e){}
   if(dl){try{await dl.save({filename:name,data:blob});return}catch(e){if(e&&e.code==='declined')return}}
   try{const file=new File([blob],name,{type:'application/pdf'});
@@ -1104,6 +1109,126 @@ async function pdf(){
     P.map((p,i)=>`${i+1}. ${p.cliente} | Factura ${p.factura} | ${fMoney(p.monto)} (${p.tipoPago==='credito'?'Crédito':'Contado'}) | ${p.estatus?NOM[p.estatus]:'Pendiente'}${p.devolucion?' (Devolución '+fMoney(p.montoDevolucion)+')':''} | ${fFH(p.hora)||'-'} | ${p.obs||'Sin observaciones'}`).join('\n')+
     `\n\nCódigo de reporte:\n${r.codigoInforme||''}`;
   pintar();
+}
+/* ---- Cola de envío al servidor: todo se guarda primero en el celular y se manda en cuanto hay internet ---- */
+let sincronizando=false,pedirOtra=false;
+const esErrorDeRed=e=>/No hay conexión/i.test(String(e&&e.message));
+function idsPendientes(){try{return JSON.parse(localStorage.getItem('sincPend')||'[]')}catch(e){return[]}}
+function guardarIdsPendientes(a){try{localStorage.setItem('sincPend',JSON.stringify(Array.from(new Set(a))))}catch(e){}}
+function cuantasPendientes(){return idsPendientes().length}
+function marcarPendiente(r,tipo,paradaId){
+  if(tipo==='final'){r.vSinc=(r.vSinc||0)+1;r.finalPendiente=true}
+  else if(tipo==='km'){r.vKm=(r.vKm||0)+1;r.kmPend=true;r.sincPendiente=true}
+  else{r.pendEv=r.pendEv||{};r.pendEv[paradaId]=(r.pendEv[paradaId]||0)+1;r.sincPendiente=true}
+  guardarIdsPendientes(idsPendientes().concat([r.id]));
+  actualizarBarraSinc();
+}
+function idsEventos(r){
+  const ks=Object.keys(r.pendEv||{});
+  if(ks.length)return ks;
+  // ruta marcada por la version anterior (sin lista): se manda lo que ya tiene estatus
+  if(!r.pendEv&&r.sincPendiente){if(r.kmInicial>0)r.kmPend=true;return r.paradas.filter(p=>p.estatus).map(p=>p.id)}
+  return [];
+}
+function quitarPendienteSiYaNo(r){if(!r.sincPendiente&&!r.finalPendiente)guardarIdsPendientes(idsPendientes().filter(x=>x!==r.id))}
+function actualizarBarraSinc(){
+  const b=$('sincBar'),n=cuantasPendientes();
+  if(!b)return;
+  b.hidden=!n;
+  const t=$('sincTexto');if(t&&n)t.textContent='⏳ '+n+' ruta(s) con datos sin enviar al servidor. Se enviarán solos en cuanto haya internet.';
+}
+/* ===== INICIO: ENVIO A SUPABASE (editable) ===================================================
+   Aqui esta TODO lo que la app escribe en Supabase al cerrar una entrega y al finalizar una ruta.
+   Si en tu Supabase una TABLA o una COLUMNA se llama distinto, cambia SOLO el texto de la DERECHA
+   (entre comillas). No cambies el de la izquierda.
+============================================================================================ */
+const TABLA={rutas:'rutas',entregas:'entregas',temporal:'temporal',orden_entrega:'orden_entrega'};
+const COLUMNAS={
+  rutas:{id:'id',numero_empleado:'numero_empleado',chofer:'chofer',ruta:'ruta',unidad:'unidad',fecha:'fecha',estatus:'estatus',km_inicial:'km_inicial',n_total:'n_total',n_clientes:'n_clientes',n_recolectas:'n_recolectas',
+    n_recolectas_realizadas:'n_recolectas_realizadas',n_recolectas_reprogramar:'n_recolectas_reprogramar',n_recolectas_canceladas:'n_recolectas_canceladas',
+    n_entregado:'n_entregado',n_reenvio:'n_reenvio',n_cancelado:'n_cancelado',monto_ruta:'monto_ruta',monto_devoluciones:'monto_devoluciones',
+    monto_reenvio:'monto_reenvio',monto_cancelado:'monto_cancelado',efectividad:'efectividad',paradas:'paradas',finalizada_en:'finalizada_en',
+    monto_contado:'monto_contado',n_contado:'n_contado',monto_credito:'monto_credito',n_credito:'n_credito',monto_neto:'monto_neto'},
+  entregas:{ruta_id:'ruta_id',parada_id:'parada_id',factura:'factura',estatus:'estatus',hora:'hora',obs:'obs'},
+  temporal:{mid:'mid',codigo:'codigo',cliente:'cliente',vendedor:'vendedor',ruta:'ruta',pago:'pago',fecha:'fecha',total:'total',emp:'emp',
+    estatus:'estatus',semana:'semana',anio:'anio',info:'info',historial:'historial'},
+  orden_entrega:{ruta:'ruta',orden:'orden',actualizado_en:'actualizado_en'}
+};
+const col=(t,k)=>(COLUMNAS[t]&&COLUMNAS[t][k])||k;
+const cols=(t,datos)=>{const o={};Object.keys(datos).forEach(k=>{o[col(t,k)]=datos[k]});return o};
+let modoSnapshot=false;
+
+/* ---- A) Cada entrega cerrada: se manda SOLO esa entrega (~160 bytes), no toda la ruta ---- */
+async function enviarEventos(r,ids){
+  if(modoSnapshot)return enviarAvanceSnapshot(r);
+  const enviados=Object.assign({},r.pendEv||{});
+  const filas=ids.map(id=>r.paradas.find(p=>p.id===id)).filter(p=>p&&p.estatus)
+    .map(p=>cols('entregas',{ruta_id:r.id,parada_id:p.id,factura:p.factura,estatus:p.estatus,hora:p.hora||null,obs:(p.obs||'').slice(0,300)}));
+  if(filas.length){
+    try{await sbFetch('/rest/v1/'+TABLA.entregas,{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(filas)})}
+    catch(e){
+      const m=String(e&&e.message);
+      if(esErrorDeRed(e))throw e;
+      if(/foreign key|violates/i.test(m))throw new Error('RUTA_NO_ENCONTRADA');
+      // si tu Supabase todavia no tiene la tabla "entregas", se usa el envio anterior (toda la ruta) para no perder nada
+      if(/entregas|schema cache|does not exist|relation/i.test(m)){modoSnapshot=true;return enviarAvanceSnapshot(r)}
+      throw e;
+    }
+  }
+  ids.forEach(id=>{if(r.pendEv&&r.pendEv[id]===enviados[id])delete r.pendEv[id]});
+}
+async function enviarAvanceSnapshot(r){
+  const datos=cols('rutas',{paradas:r.paradas.map(p=>Object.assign({},p,{fotos:[],foto:''}))});
+  if(r.kmInicial>0)Object.assign(datos,cols('rutas',{km_inicial:r.kmInicial}));
+  const filas=await sbUpdate(TABLA.rutas,col('rutas','id')+'=eq.'+encodeURIComponent(r.id),datos);
+  if(!filas||!filas.length)throw new Error('RUTA_NO_ENCONTRADA');
+  r.pendEv={};r.kmPend=false;
+}
+async function enviarKm(r){
+  const v=r.vKm||0;
+  const filas=await sbUpdate(TABLA.rutas,col('rutas','id')+'=eq.'+encodeURIComponent(r.id),cols('rutas',{km_inicial:r.kmInicial||0}));
+  if(!filas||!filas.length)throw new Error('RUTA_NO_ENCONTRADA');
+  if((r.vKm||0)===v)r.kmPend=false;
+}
+
+/* ---- B) Al finalizar la ruta: totales + clientes completos (una sola vez) ---- */
+async function enviarFinalizacion(r){
+  const t=totales(r),v=r.vSinc||0;
+  const orden=r.paradas.filter(p=>p.hora).sort((a,b)=>new Date(a.hora)-new Date(b.hora)).map(p=>p.cliente);
+  const filtroRuta=col('rutas','id')+'=eq.'+encodeURIComponent(r.id);
+  // 1) Lo esencial: SIEMPRE debe guardarse, aunque falte correr alguna actualización reciente de la base de datos.
+  const filasActualizadas=await sbUpdate(TABLA.rutas,filtroRuta,cols('rutas',{
+    estatus:'finalizada',km_inicial:r.kmInicial||0,
+    n_total:t.nRuta,n_clientes:t.nClientes,n_recolectas:t.nRecolectas,
+    n_recolectas_realizadas:t.recRealizadas.length,n_recolectas_reprogramar:t.recReprogramar.length,n_recolectas_canceladas:t.recCancelado.length,
+    n_entregado:t.entregado.length,n_reenvio:t.reenvio.length,n_cancelado:t.cancelado.length,
+    monto_ruta:t.montoRuta,monto_devoluciones:t.montoDevoluciones,monto_reenvio:t.montoReenvio,monto_cancelado:t.montoCancelado,
+    efectividad:Math.round(t.efectividad*10)/10,paradas:r.paradas.map(p=>Object.assign({},p,{fotos:[],foto:'',obs:''})),
+    finalizada_en:new Date(r.finalizada||Date.now()).toISOString()
+  }));
+  if(!filasActualizadas||!filasActualizadas.length)throw new Error('RUTA_NO_ENCONTRADA');
+  // 2) Campos agregados después (columnas de supabase-schema-dashboard.sql)
+  try{
+    await sbUpdate(TABLA.rutas,filtroRuta,cols('rutas',{
+      monto_contado:t.montoContado,n_contado:t.nContado,monto_credito:t.montoCredito,n_credito:t.nCredito,monto_neto:t.montoFinal
+    }));
+  }catch(e2){if(esErrorDeRed(e2))throw e2;console.error('No se pudieron guardar los campos nuevos (revisa si corriste supabase-schema-dashboard.sql):',e2)}
+  // 3) Memoria del orden en que se entregó (para ordenar esa ruta la próxima vez)
+  if(orden.length){
+    try{await sbFetch('/rest/v1/'+TABLA.orden_entrega,{method:'POST',headers:{Prefer:'resolution=merge-duplicates'},body:JSON.stringify(cols('orden_entrega',{ruta:r.ruta,orden,actualizado_en:new Date().toISOString()}))})}
+    catch(e3){if(esErrorDeRed(e3))throw e3}
+  }
+  // 4) Las facturas con reenvío regresan a "pendientes de enrutar"
+  let aviso='';
+  try{
+    const n=await devolverReenviosAPendientes(r);
+    if(n)aviso=' '+n+' factura(s) en reenvío regresaron a pendientes de enrutar.';
+  }catch(e4){if(esErrorDeRed(e4))throw e4;aviso=' No se pudieron regresar los reenvíos a pendientes ('+e4.message+').';console.error(e4)}
+  // 5) Limpieza: las entregas sueltas ya viajan dentro de la ruta final
+  try{await sbFetch('/rest/v1/'+TABLA.entregas+'?'+col('entregas','ruta_id')+'=eq.'+encodeURIComponent(r.id),{method:'DELETE'})}
+  catch(e5){if(esErrorDeRed(e5))throw e5}
+  if((r.vSinc||0)===v){r.finalPendiente=false;r.sincPendiente=false;r.pendEv={};r.kmPend=false}
+  return aviso;
 }
 function semanaDelAnio(d){
   d=d||new Date();
@@ -1117,50 +1242,78 @@ async function devolverReenviosAPendientes(r){
   const reenvios=r.paradas.filter(p=>p.estatus==='reenvio'&&!esRecolecta(p.factura));
   if(!reenvios.length)return 0;
   const hoy=new Date();
+  // si esto se ejecuta dos veces, no se duplica: se salta la que ya esta pendiente con ese folio
   const lista=reenvios.map(p=>'"'+String(p.factura).replace(/"/g,'')+'"').join(',');
-  const ya=await sbSelect('temporal','estatus=eq.pendiente%20de%20enrutar&mid=in.('+encodeURIComponent(lista)+')&select=mid')||[];
-  const yaSet=new Set(ya.map(x=>String(x.mid)));
+  const cMid=col('temporal','mid');
+  const ya=await sbSelect(TABLA.temporal,col('temporal','estatus')+'=eq.pendiente%20de%20enrutar&'+cMid+'=in.('+encodeURIComponent(lista)+')&select='+cMid)||[];
+  const yaSet=new Set(ya.map(x=>String(x[cMid])));
   const nuevas=reenvios.filter(p=>!yaSet.has(String(p.factura)));
   if(!nuevas.length)return 0;
-  const filas=nuevas.map(p=>({mid:p.factura,codigo:'',cliente:p.cliente,vendedor:'',ruta:'',pago:p.tipoPago==='credito'?'Crédito':'Contado',fecha:'',
+  const filas=nuevas.map(p=>cols('temporal',{mid:p.factura,codigo:'',cliente:p.cliente,vendedor:'',ruta:'',pago:p.tipoPago==='credito'?'Crédito':'Contado',fecha:'',
     total:p.monto,emp:null,estatus:'pendiente de enrutar',semana:semanaDelAnio(hoy),anio:hoy.getFullYear(),info:p.info||'',historial:p.historial||[]}));
-  try{await sbInsert('temporal',filas)}
+  try{await sbInsert(TABLA.temporal,filas)}
   catch(err){
     if(/historial|info|schema cache/i.test(String(err&&err.message))){
-      await sbInsert('temporal',filas.map(f=>{const c=Object.assign({},f);delete c.historial;delete c.info;return c}));
+      await sbInsert(TABLA.temporal,filas.map(f=>{const c=Object.assign({},f);delete c[col('temporal','historial')];delete c[col('temporal','info')];return c}));
     }else throw err;
   }
   return filas.length;
 }
-async function sincronizarConSupabase(r,t){
-  if(!sbListo())return;
+/* ---- C) Al presionar "Buscar rutas nuevas": lee las rutas asignadas al chofer y las marca "en proceso" ---- */
+async function leerRutasAsignadas(numero){
+  const filas=await sbSelect(TABLA.rutas,col('rutas','numero_empleado')+'=eq.'+encodeURIComponent(numero)+'&'+col('rutas','estatus')+'=eq.programada&select=*')||[];
+  return filas.map(f=>({id:f[col('rutas','id')],numero_empleado:f[col('rutas','numero_empleado')],chofer:f[col('rutas','chofer')],
+    ruta:f[col('rutas','ruta')],unidad:f[col('rutas','unidad')],fecha:f[col('rutas','fecha')],paradas:f[col('rutas','paradas')]}));
+}
+async function marcarRutaEnProceso(id){
+  await sbUpdate(TABLA.rutas,col('rutas','id')+'=eq.'+encodeURIComponent(id),cols('rutas',{estatus:'en proceso'}));
+}
+/* ===== FIN: ENVIO A SUPABASE (editable) ======================================================= */
+async function sincronizarPendientes(op){
+  op=op||{};
+  if(sincronizando){pedirOtra=true;return}   // llego otro aviso mientras se enviaba: se repite al terminar
+  if(!sbListo()||!cuantasPendientes())return;
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){if(op.manual)toast('Sin internet por ahora. Se enviará solo cuando vuelva.');return}
+  sincronizando=true;
+  let mensaje='',huboError=false;
   try{
-    // 1) Lo esencial: SIEMPRE debe guardarse, aunque falte correr alguna actualización reciente de la base de datos.
-    const filasActualizadas=await sbUpdate('rutas','id=eq.'+encodeURIComponent(r.id),{
-      estatus:'finalizada',km_inicial:r.kmInicial||0,
-      n_total:t.nRuta,n_clientes:t.nClientes,n_recolectas:t.nRecolectas,
-      n_recolectas_realizadas:t.recRealizadas.length,n_recolectas_reprogramar:t.recReprogramar.length,n_recolectas_canceladas:t.recCancelado.length,
-      n_entregado:t.entregado.length,n_reenvio:t.reenvio.length,n_cancelado:t.cancelado.length,
-      monto_ruta:t.montoRuta,monto_devoluciones:t.montoDevoluciones,monto_reenvio:t.montoReenvio,monto_cancelado:t.montoCancelado,
-      efectividad:Math.round(t.efectividad*10)/10,paradas:r.paradas.map(p=>Object.assign({},p,{fotos:[],foto:'',obs:''})),finalizada_en:new Date().toISOString()
-    });
-    if(!filasActualizadas||!filasActualizadas.length){
-      throw new Error('El servidor no encontró esta ruta (id '+r.id+'). Es probable que se haya creado más de una copia de esta ruta en el administrador; pide que la vuelvan a asignar y descárgala de nuevo.');
+    for(const id of idsPendientes().slice()){
+      let r=rutas.find(x=>x.id===id);
+      if(!r){try{r=(await dbAll()).find(x=>x.id===id)}catch(e){}}
+      if(!r){guardarIdsPendientes(idsPendientes().filter(x=>x!==id));continue}
+      const esFinal=!!r.finalPendiente,eraReintento=!!r.sincFallo;
+      try{
+        if(esFinal){mensaje+=(mensaje?'':'Ruta enviada al servidor.')+await enviarFinalizacion(r)}
+        else if(r.sincPendiente){
+          const ids=idsEventos(r);
+          if(r.kmPend)await enviarKm(r);
+          if(ids.length)await enviarEventos(r,ids);
+          r.sincPendiente=!!(r.kmPend||Object.keys(r.pendEv||{}).length);
+          if(eraReintento&&!mensaje)mensaje='Se enviaron los datos que estaban pendientes.';
+        }
+        r.sincFallo=false;
+      }catch(e){
+        if(e&&e.message==='RUTA_NO_ENCONTRADA'){r.finalPendiente=false;r.sincPendiente=false;r.sincFallo=false;mensaje+=' La ruta "'+r.ruta+'" ya no existe en el servidor.'}
+        else if(esErrorDeRed(e)){r.sincFallo=true;huboError=true;try{await guardar(r)}catch(_){}break}
+        else{console.error('Envío pendiente:',e);r.sincFallo=true;huboError=true;if(op.manual||!r.errAvisado){r.errAvisado=true;toast('No se pudo enviar: '+e.message)}continue}
+      }
+      try{await guardar(r)}catch(e){}
+      quitarPendienteSiYaNo(r);
     }
-    // 2) Campos agregados después (columnas de supabase-schema-dashboard.sql): si aún no corriste ese script,
-    //    esto puede fallar, pero ya NO se lleva entre pies el guardado esencial de arriba.
-    try{
-      await sbUpdate('rutas','id=eq.'+encodeURIComponent(r.id),{
-        monto_contado:t.montoContado,n_contado:t.nContado,monto_credito:t.montoCredito,n_credito:t.nCredito,monto_neto:t.montoFinal
-      });
-    }catch(e2){console.error('No se pudieron guardar los campos nuevos (revisa si corriste supabase-schema-dashboard.sql):',e2)}
-    let avisoReenvio='';
-    try{
-      const n=await devolverReenviosAPendientes(r);
-      if(n)avisoReenvio=' '+n+' factura(s) en reenvío regresaron a pendientes de enrutar.';
-    }catch(e3){avisoReenvio=' No se pudieron regresar los reenvíos a pendientes ('+e3.message+').';console.error(e3)}
-    toast('Reporte sincronizado con el servidor.'+avisoReenvio);
-  }catch(e){toast('No se pudo sincronizar con el servidor: '+e.message+'. El PDF local sí se guardó; vuelve a finalizar cuando haya conexión.')}
+  }finally{sincronizando=false;actualizarBarraSinc();if(pedirOtra){pedirOtra=false;setTimeout(()=>{sincronizarPendientes()},0)}}
+  if(mensaje)toast(mensaje);else if(op.manual&&huboError)toast('No hay conexión todavía. Se reintentará solo.');
+}
+function iniciarSincronizacionAutomatica(){
+  window.addEventListener('online',()=>{sincronizarPendientes()});
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)sincronizarPendientes()});
+  setInterval(()=>{if(cuantasPendientes())sincronizarPendientes()},60000);
+  const b=$('btnEnviarAhora');if(b)b.onclick=()=>{toast('Enviando…');sincronizarPendientes({manual:true})};
+}
+const rutaAbierta=r=>r.estado!=='finalizada';
+function abrirRutaEnCurso(){
+  // si tiene UNA sola ruta ya iniciada (con km inicial) y sin finalizar, se retoma sola, sin necesitar internet
+  const iniciadas=rutas.filter(r=>rutaAbierta(r)&&r.kmInicial>0);
+  if(iniciadas.length===1){rutaId=iniciadas[0].id;try{localStorage.setItem('rutaId',rutaId)}catch(e){}}
 }
 
 
@@ -1204,7 +1357,9 @@ const CONTROL_VERSIONES=[
   {fecha:'2026-10-11',cambio:'Cada entrega registrada ahora se sincroniza en vivo con Supabase (no solo al finalizar); al finalizar la ruta se guarda la memoria del orden real de entrega, para usarse en la próxima vez que se arme esa misma ruta.'},
   {fecha:'2026-10-22',cambio:'Cada chofer solo ve y trabaja sus propias rutas (aunque compartan celular); solo se pueden eliminar rutas finalizadas; al finalizar ya no se guardan PDF, fotos ni observaciones en la base de datos; corrección del guardado de estatus finalizada (ahora avisa si el servidor no encuentra la ruta); el km inicial se sube al capturarlo; se quita el botón Actualizar app.'},
   {fecha:'2026-10-22',cambio:'Las fotos ya no se suben a Supabase en ningún momento (solo quedan en el celular, para el PDF), para reducir el consumo de datos móviles. Las observaciones y el estatus de cada entrega siguen sincronizándose en vivo.'},
-  {fecha:'2026-10-28',cambio:'Cada entrega queda anotada en el historial de la factura; las facturas en reenvío regresan a pendientes de enrutar al finalizar la ruta, con su motivo y el chofer; la tarjeta del cliente muestra la información de la factura (vendedor, empaques).'}
+  {fecha:'2026-10-28',cambio:'Cada entrega queda anotada en el historial de la factura; las facturas en reenvío regresan a pendientes de enrutar al finalizar la ruta, con su motivo y el chofer; la tarjeta del cliente muestra la información de la factura (vendedor, empaques).'},
+  {fecha:'2026-10-28',cambio:'La app abre aunque no haya internet (se corrigieron la hoja de fuentes que bloqueaba la pantalla y el service worker); cada entrega cerrada y la finalización se guardan primero en el celular y se envían solas al volver el internet o el wifi, con aviso de datos pendientes; si ya hay una ruta abierta no se buscan rutas nuevas automáticamente (solo con el botón Buscar rutas nuevas) y la ruta iniciada se retoma sola.'},
+  {fecha:'2026-10-28',cambio:'Ahorro de datos: cada entrega cerrada manda solo esa entrega (tabla entregas) en vez de toda la ruta, en lote al volver el internet, con respaldo al envío anterior si falta la tabla; todo lo que se escribe en Supabase quedó en un bloque editable con los nombres de tablas y columnas; el código de reporte usa nombres con guion bajo.'}
 ];
 function fechaLegible(iso){const d=new Date(iso+'T12:00');return d.toLocaleDateString('es-MX',{day:'numeric',month:'long',year:'numeric'})}
 function mostrarControlVersiones(){
@@ -1229,6 +1384,12 @@ function mostrarControlVersiones(){
   }catch(e){ /* sin servidor disponible; se queda la fecha del control de versiones */ }
 })();
 
+if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost')){
+  navigator.serviceWorker.register('sw.js').then(function(){
+    // primera visita: guardar tambien esta pagina, para que la proxima vez abra aunque no haya internet
+    if(!navigator.serviceWorker.controller){navigator.serviceWorker.ready.then(function(){return fetch(location.href)}).catch(function(){})}
+  }).catch(function(){});
+}
 /* ---- Inicio: diagnóstico automático de cómo se abrió el archivo ---- */
 function autodiagnostico(){
   if(!yaInstalada())$('btnInstalar').hidden=false;
@@ -1247,8 +1408,12 @@ function autodiagnostico(){
   actualizarConexion();estadoLibs();precargarLibs();
   await cargarRutasDeEstaSesion();
   if(!ruta())rutaId=null;
+  abrirRutaEnCurso();
   llenarSel();vista();pintar();
+  actualizarBarraSinc();iniciarSincronizacionAutomatica();
+  sincronizarPendientes();
 })();
 </script>
 </body>
 </html>
+
