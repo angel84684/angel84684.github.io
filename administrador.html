@@ -259,6 +259,15 @@ fieldset{border:0;padding:0;margin:0 0 12px}
 
     <form id="fCliente" novalidate hidden>
       <div class="grid">
+        <div class="f full" id="campoFacturaCargada">
+          <label for="selFacturaCargada">Elegir una factura ya cargada (opcional)</label>
+          <div style="display:flex;gap:6px;align-items:center">
+            <select id="selFacturaCargada" style="flex:1;min-width:0"><option value="">— Escribir a mano —</option></select>
+            <button type="button" class="btn sm" id="btnRefrescarFacturas" aria-label="Actualizar la lista de facturas">🔄</button>
+          </div>
+          <input type="text" id="buscarFacturaCargada" autocomplete="off" placeholder="Buscar por número de factura o cliente" style="margin-top:6px">
+          <p class="meta" id="infoFacturaCargada"></p>
+        </div>
         <div class="f full"><label for="cliente">Nombre del cliente</label><input type="text" id="cliente" autocomplete="off" placeholder="Ej. Abarrotes La Esperanza"></div>
         <div class="f full"><label for="factura">Factura</label><input type="text" id="factura" autocomplete="off" placeholder="Ej. A-10234"></div>
         <div class="f" id="campoMonto"><label for="monto">Monto de la factura</label><input type="text" inputmode="decimal" id="monto" autocomplete="off" placeholder="Ej. 1500.00"></div>
@@ -400,12 +409,21 @@ async function empacar(o){
   let s='';b.forEach(c=>s+=String.fromCharCode(c));
   return p+btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 }
+const CLAVES_INFORME=['tipo','v','ruta','chofer','unidad','km','kmFinal','nTotal','nEntregado','nReenvio','nCancelado','montoRuta','montoDevoluciones','montoReenvio','montoCancelado','efectividad','nClientes','nRecolectas','nRecolectasRealizadas','nRecolectasReprogramar','nRecolectasCanceladas'];
+function normalizarInforme(o){
+  // el codigo puede traer los nombres como nTotal o como n_Total: aqui se unifican para leerlos igual
+  if(!o||typeof o!=='object'||Array.isArray(o))return o;
+  const canon={};CLAVES_INFORME.forEach(k=>{canon[k.toLowerCase()]=k});
+  const r={};
+  Object.keys(o).forEach(k=>{const c=canon[k.replace(/_/g,'').toLowerCase()];r[c||k]=o[k]});
+  return r;
+}
 async function desempacar(t){
   const limpio=String(t).normalize('NFKC').replace(/[\s\u00A0\u200B]+/g,'');
   const m=(limpio.match(/R[01]\.[A-Za-z0-9_-]{20,}/g)||[]).pop();if(!m)throw 0;
   let b=Uint8Array.from(atob(m.slice(3).replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
   if(m[1]==='1')b=new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
-  return JSON.parse(new TextDecoder().decode(b));
+  return normalizarInforme(JSON.parse(new TextDecoder().decode(b)));
 }
 const vacio=p=>({id:String(p.id).slice(0,40),cliente:String(p.cliente).slice(0,120),factura:String(p.factura).slice(0,60),
   monto:Number(p.monto)||0,tipoPago:esCredito(p.tipoPago)?'credito':'contado',
@@ -457,6 +475,7 @@ function vista(){
   if(vistaAdmin==='dashboard')cargarDashboard();
   if(vistaAdmin==='recibir'){pintarTablaInfo();if(sbListo()){sincronizarInformesDesdeSupabase();cargarProgramadasRecibir();cargarTemporalRecibir();}}
   if(vistaAdmin==='crear'&&sbListo())sincronizarRutasDesdeSupabase();
+  if(vistaAdmin==='crear')cargarFacturasPendientes();
   if(vistaAdmin==='choferes')cargarChoferes();
   if(vistaAdmin==='seguimiento'){cargarSeguimiento();iniciarAutoRefrescoSeguimiento()}
   else detenerAutoRefrescoSeguimiento();
@@ -637,7 +656,7 @@ function esIdDeSupabase(id){
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id||''));
 }
 async function subirRutaASupabase(r){
-  if(!sbListo())return;
+  if(!sbListo())return false;
   try{
     const yaExiste=esIdDeSupabase(r.id);
     if(yaExiste){
@@ -645,20 +664,21 @@ async function subirRutaASupabase(r){
       const actual=await sbSelect('rutas','id=eq.'+encodeURIComponent(r.id)+'&select=estatus');
       if(actual&&actual[0]&&actual[0].estatus==='finalizada'){
         toast('Esta ruta ya fue finalizada por el chofer; ya no se puede modificar.');
-        return;
+        return false;
       }
     }
     await aplicarOrdenMemoria(r);
     const t=totales(r),hoy=new Date();
-    const payload={numero_empleado:r.numeroEmpleado,chofer:r.chofer,ruta:r.ruta,unidad:r.unidad,fecha:r.fecha,paradas:r.paradas||[],
+    const payload={numero_empleado:r.numeroEmpleado,chofer:r.chofer,ruta:r.ruta,unidad:r.unidad,fecha:r.fecha,
+      paradas:(r.paradas||[]).map(p=>{const c=Object.assign({},p);delete c.tmpId;return c}),
       n_total:t.nRuta,n_clientes:t.nClientes,n_recolectas:t.nRecolectas,
       monto_ruta:t.montoRuta,monto_contado:t.montoContado,n_contado:t.nContado,monto_credito:t.montoCredito,n_credito:t.nCredito,
       semana:semanaDelAnio(hoy),anio:hoy.getFullYear()};
-
+    let guardada=false;
     if(yaExiste){
       // actualizar la MISMA fila (no crear otra); asi el chofer ve los cambios si ya la habia descargado
       const filas=await sbUpdate('rutas','id=eq.'+encodeURIComponent(r.id),payload);
-      if(filas&&filas.length){r.__asignada=true;pintar();toast('Ruta actualizada en el servidor')}
+      if(filas&&filas.length){r.__asignada=true;pintar();toast('Ruta actualizada en el servidor');guardada=true}
       else toast('No se encontró esta ruta en el servidor; puede que ya se haya archivado.');
     }else{
       payload.estatus='programada';
@@ -671,10 +691,63 @@ async function subirRutaASupabase(r){
         r.__asignada=true;
         llenarSel();pintar();
         toast('Ruta asignada y subida al servidor');
+        guardada=true;
       }
     }
-  }catch(e){toast('No se pudo subir al servidor: '+e.message+'. La ruta sigue en este celular.')}
+    if(guardada)await limpiarTemporalDeRuta(r);
+    return guardada;
+  }catch(e){toast('No se pudo subir al servidor: '+e.message+'. La ruta sigue en este celular.');return false}
 }
+/* ---- Elegir una factura ya cargada (tabla "temporal") para agregarla a la ruta ---- */
+let facturasPendientes=[],facturaElegida=null,ultimaCargaFacturas=0;
+async function cargarFacturasPendientes(forzar){
+  if(!sbListo())return;
+  if(!forzar&&Date.now()-ultimaCargaFacturas<20000)return;
+  ultimaCargaFacturas=Date.now();
+  try{facturasPendientes=await sbSelect('temporal','order=mid.asc&select=*')||[]}catch(e){}
+  pintarSelFacturas();
+}
+function pintarSelFacturas(){
+  const sel=$('selFacturaCargada');if(!sel)return;
+  const r=ruta(),enRuta=new Set((r&&Array.isArray(r.paradas)?r.paradas:[]).map(x=>String(x.factura)));
+  const q=(($('buscarFacturaCargada').value)||'').trim().toLowerCase();
+  const lista=facturasPendientes.filter(f=>!enRuta.has(String(f.mid)))
+    .filter(f=>!q||String(f.mid).toLowerCase().indexOf(q)>=0||String(f.cliente||'').toLowerCase().indexOf(q)>=0);
+  const previo=facturaElegida?facturaElegida.id:'';
+  sel.innerHTML='<option value="">— Escribir a mano —</option>'+lista.map(f=>'<option value="'+esc(f.id)+'">'+esc(f.mid)+' · '+esc(f.cliente)+' · '+fMoney(f.total)+(f.pago?' · '+esc(f.pago):'')+'</option>').join('');
+  sel.value=lista.some(f=>f.id===previo)?previo:'';
+  $('infoFacturaCargada').textContent=facturasPendientes.length
+    ?lista.length+' de '+facturasPendientes.length+' factura(s) pendientes de enrutar.'
+    :'No hay facturas pendientes cargadas (se cargan en "Cargar Facturas").';
+}
+async function limpiarTemporalDeRuta(r){
+  // las facturas que se agregaron desde la lista salen de "pendientes" SOLO cuando la ruta ya quedo guardada en el servidor
+  const pend=(r.paradas||[]).filter(x=>x.tmpId);
+  if(!pend.length||!sbListo())return;
+  let cambio=false;
+  for(const x of pend){
+    try{await sbDelete('temporal','id=eq.'+encodeURIComponent(x.tmpId));delete x.tmpId;cambio=true}
+    catch(e){ /* se reintenta en la proxima actualizacion de la ruta */ }
+  }
+  if(cambio){try{await guardar(r)}catch(e){}}
+  await cargarFacturasPendientes(true);
+}
+$('selFacturaCargada').onchange=()=>{
+  const f=facturasPendientes.find(x=>x.id===$('selFacturaCargada').value);
+  facturaElegida=f||null;
+  if(!f)return;   // volver a "Escribir a mano" no borra lo que ya estaba escrito
+  $('cliente').value=f.cliente+(f.codigo?' ('+f.codigo+')':'');
+  $('factura').value=f.mid;
+  $('monto').value=(f.total==null?'':String(f.total));
+  $('tipoPago').value=esCredito(f.pago)?'credito':'contado';
+  ajustarCamposRecolecta();
+};
+$('buscarFacturaCargada').addEventListener('input',pintarSelFacturas);
+$('btnRefrescarFacturas').onclick=()=>cargarFacturasPendientes(true);
+$('factura').addEventListener('input',()=>{
+  // si se cambia el numero despues de elegir, ya es una captura manual
+  if(facturaElegida&&$('factura').value.trim()!==String(facturaElegida.mid)){facturaElegida=null;$('selFacturaCargada').value=''}
+});
 $('fCliente').onsubmit=async e=>{
   e.preventDefault();
   const cliente=$('cliente').value.trim(),factura=$('factura').value.trim();
@@ -683,8 +756,26 @@ $('fCliente').onsubmit=async e=>{
   const f=[!cliente&&'nombre del cliente',!factura&&'factura',!recolecta&&!(monto>0)&&'monto de la factura'].filter(Boolean);
   if(f.length){$('errC').textContent='Falta: '+f.join(', ')+'.';return}
   $('errC').textContent='';
-  const r=ruta();r.paradas.push(vacio({id:uid(),cliente,factura,monto,tipoPago:recolecta?'contado':$('tipoPago').value}));
-  await guardar(r);$('fCliente').reset();ajustarCamposRecolecta();pintar();toast(recolecta?'Recolecta agregada':'Cliente agregado');
+  const r=ruta(),p=vacio({id:uid(),cliente,factura,monto,tipoPago:recolecta?'contado':$('tipoPago').value});
+  const elegida=(facturaElegida&&String(facturaElegida.mid)===factura)?facturaElegida:null;
+  if(elegida){
+    // viene de las facturas cargadas: conserva su informacion e historial y suma la fecha de enrutamiento
+    p.info=elegida.info||[elegida.vendedor&&('Vendedor: '+elegida.vendedor),elegida.emp!=null&&('Empaques: '+elegida.emp),elegida.fecha&&('Fecha factura: '+elegida.fecha)].filter(Boolean).join(' · ');
+    p.historial=(Array.isArray(elegida.historial)?elegida.historial:[]).concat([{tipo:'enrutamiento',f:new Date().toISOString(),texto:r.ruta+' · '+r.chofer+' · '+r.unidad}]);
+    p.tmpId=elegida.id;
+  }
+  r.paradas.push(p);
+  await guardar(r);$('fCliente').reset();facturaElegida=null;ajustarCamposRecolecta();pintar();
+  toast(recolecta?'Recolecta agregada':'Cliente agregado');
+  if(elegida){
+    if(esIdDeSupabase(r.id)){
+      await subirRutaASupabase(r);   // guarda la ruta en el servidor y, hasta entonces, la factura sale de "pendientes"
+      toast(r.paradas.some(x=>x.tmpId)
+        ?'Se agregó a la ruta, pero la factura sigue en pendientes porque no se pudo actualizar el servidor. Presiona "Actualizar ruta".'
+        :'Factura agregada a la ruta. Ya no aparece en pendientes de enrutar.');
+    }else toast('Agregada a la ruta. Cuando la asignes al chofer saldrá de pendientes de enrutar.');
+    await cargarFacturasPendientes(true);
+  }
 };
 function ajustarCamposRecolecta(){
   const rec=esRecolecta($('factura').value);
@@ -695,6 +786,7 @@ $('factura').addEventListener('input',ajustarCamposRecolecta);
 
 /* ---- Vista de la ruta abierta (solo lectura + compartir) ---- */
 function pintar(){
+  pintarSelFacturas();
   const r=ruta(),D=$('detalle');
   if(!r){D.innerHTML='<div class="vacio">Crea o carga una ruta para verla aquí.</div>';return}
   const t=totales(r);
@@ -835,7 +927,7 @@ async function cargarProgramadasRecibir(){
   try{
     const filas=await sbSelect('rutas','estatus=in.(programada,en%20proceso)&order=creada_en.desc&select=*')||[];
     programadasRecibir=filas.filter(r=>r.estatus==='programada');
-    enProcesoRecibir=filas.filter(r=>r.estatus==='en proceso');
+    enProcesoRecibir=await fusionarEntregas(filas.filter(r=>r.estatus==='en proceso'));
   }catch(e){programadasRecibir=[];enProcesoRecibir=[]}
   pintarTablaInfo();
 }
@@ -935,7 +1027,7 @@ async function cargarDashboard(){
       sbSelect('rutas','select=*&order=creada_en.desc'),
       sbSelect('temporal','select=*')
     ]);
-    dashDatos={rutasAll:rutasAll||[],temporalAll:temporalAll||[]};
+    dashDatos={rutasAll:await fusionarEntregas(rutasAll||[]),temporalAll:temporalAll||[]};
     llenarFiltrosDash();
     pintarDash();
   }catch(e){$('dashBody').innerHTML='<div class="err">No se pudo cargar el Dashboard: '+e.message+'</div>'}
@@ -1546,7 +1638,9 @@ const CONTROL_VERSIONES=[
   {fecha:'2026-10-22',cambio:'Seguimiento por ruta ya no muestra fotos (ya no se suben); sigue mostrando estatus y observaciones de cada cliente.'},
   {fecha:'2026-10-28',cambio:'Recibir información ahora se llama Seguimiento de rutas y tiene caja de rutas en proceso; en rutas finalizadas, Editar y Eliminar van al inicio de cada fila; Seguimiento por ruta conserva la información de cada cliente y usa recuadros más pequeños; historial de observaciones por factura (recepción, enrutamiento, reenvío, entrega y notas manuales) visible en Cargar Facturas y Consultar factura; una factura reenviada ya no se cuenta dos veces en el Dashboard.'},
   {fecha:'2026-10-28',cambio:'Cargar Facturas: al cargar un PDF se valida que ningún número de factura esté repetido, buscando en las facturas ya cargadas y en las ya enrutadas; las repetidas se omiten y se muestra dónde está cada una.'},
-  {fecha:'2026-10-28',cambio:'Compatibilidad con Smart TV (se quitó sintaxis que navegadores de TV antiguos no entienden, las librerías externas ya no bloquean la carga, foco visible para control remoto y aviso en pantalla si la página no puede iniciar); rutas finalizadas: botones Editar y Eliminar una sola vez en el encabezado con casilla de selección única por ruta, se ven 10 rutas y luego barra vertical, el km final debe ser mayor al km inicial, se quitan las rutas locales sin km inicial y lo borrado directo en Supabase ya no se muestra.'}
+  {fecha:'2026-10-28',cambio:'Compatibilidad con Smart TV (se quitó sintaxis que navegadores de TV antiguos no entienden, las librerías externas ya no bloquean la carga, foco visible para control remoto y aviso en pantalla si la página no puede iniciar); rutas finalizadas: botones Editar y Eliminar una sola vez en el encabezado con casilla de selección única por ruta, se ven 10 rutas y luego barra vertical, el km final debe ser mayor al km inicial, se quitan las rutas locales sin km inicial y lo borrado directo en Supabase ya no se muestra.'},
+  {fecha:'2026-10-28',cambio:'El seguimiento, la caja de rutas en proceso y el Dashboard juntan las entregas sueltas (tabla entregas) con cada ruta en proceso; el lector del código de reporte entiende nombres con y sin guion bajo.'},
+  {fecha:'2026-10-28',cambio:'Creación de ruta: al agregar un cliente se puede elegir una factura ya cargada (lista desplegable con buscador, tomada de las facturas pendientes de enrutar) o seguir escribiéndola a mano; la factura elegida conserva su información e historial y sale de pendientes solo cuando la ruta ya quedó guardada en el servidor.'}
 ];
 function fechaLegible(iso){const d=new Date(iso+'T12:00');return d.toLocaleDateString('es-MX',{day:'numeric',month:'long',year:'numeric'})}
 function mostrarControlVersiones(){
@@ -1575,11 +1669,29 @@ function mostrarControlVersiones(){
 let intervaloSeguimiento=null;
 const NOM_ESTATUS_SEGUIMIENTO={entregado:'Entregada',reenvio:'Reenvío',cancelado:'Cancelada',realizada:'Entregada',reprogramar:'Reenvío'};
 const CLASE_ESTATUS_SEGUIMIENTO={entregado:'entregado',reenvio:'reenvio',cancelado:'cancelado',realizada:'entregado',reprogramar:'reenvio'};
+async function fusionarEntregas(lista){
+  // El chofer manda cada entrega cerrada a la tabla "entregas". Aqui se juntan con las paradas de cada ruta EN PROCESO.
+  const enProceso=lista.filter(r=>r&&r.estatus==='en proceso'&&r.id);
+  if(!enProceso.length)return lista;
+  let ev=[];
+  try{ev=await sbSelect('entregas','ruta_id=in.('+enProceso.map(r=>r.id).join(',')+')&select=ruta_id,parada_id,estatus,hora,obs')||[]}
+  catch(e){return lista}   // si la tabla aun no existe, se muestra lo que trae la ruta
+  if(!ev.length)return lista;
+  const mapa={};ev.forEach(x=>{mapa[x.ruta_id+'|'+x.parada_id]=x});
+  return lista.map(r=>{
+    if(!r||r.estatus!=='en proceso'||!Array.isArray(r.paradas))return r;
+    const paradas=r.paradas.map(p=>{
+      const x=mapa[r.id+'|'+p.id];
+      return x?Object.assign({},p,{estatus:x.estatus||p.estatus,hora:x.hora||p.hora,obs:(x.obs!=null&&x.obs!=='')?x.obs:p.obs}):p;
+    });
+    return Object.assign({},r,{paradas});
+  });
+}
 async function cargarSeguimiento(){
   if(!sbListo()){$('seguimientoBody').innerHTML='<div class="aviso">Configura la conexión para ver el seguimiento.</div>';return}
   try{
     const filas=await sbSelect('rutas','estatus=eq.en%20proceso&order=ruta.asc&select=*')||[];
-    pintarSeguimiento(filas);
+    pintarSeguimiento(await fusionarEntregas(filas));
   }catch(e){$('seguimientoBody').innerHTML='<div class="err">No se pudo cargar: '+e.message+'</div>'}
 }
 function pintarSeguimiento(filas){
