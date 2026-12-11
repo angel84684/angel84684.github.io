@@ -999,7 +999,7 @@ function finalizar(b){
   if(!r.paradas.length)return toast('Esta ruta no tiene clientes');
   if(pend)return toast('Faltan '+pend+' cliente(s) por registrar');
   confirmar(b,'Confirmar finalizar ruta',async()=>{
-    r.estatus='finalizada';r.finalizada=Date.now();
+    r.estado='finalizada';r.finalizada=Date.now();
     const t=totales(r);
     r.codigoInforme=await empacar({tipo:'informe',v:1,ruta:r.ruta,chofer:r.chofer,unidad:r.unidad,km:r.kmInicial||0,
       n_Total:t.nRuta,n_Entregado:t.entregado.length,n_Reenvio:t.reenvio.length,n_Cancelado:t.cancelado.length,
